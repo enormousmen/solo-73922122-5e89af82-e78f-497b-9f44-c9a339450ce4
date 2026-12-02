@@ -1,0 +1,15 @@
+services:
+  backup-controller:
+    build: .
+    container_name: backuppolicy-drill
+    ports:
+      - "8080:8080"
+    environment:
+      DB_PATH: /data/backuppolicy.db
+      PORT: "8080"
+    volumes:
+      - drill-data:/data   # SQLite 落盘,重启后沿用已生效的版本和配置
+    restart: unless-stopped
+
+volumes:
+  drill-data:

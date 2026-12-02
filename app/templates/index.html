@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>BackupPolicy CRD 换版演练</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
+         background:#0f1420; color:#dbe4f0; }
+  header { display:flex; align-items:center; gap:16px; padding:14px 20px;
+           background:#161d2e; border-bottom:1px solid #2a3550; flex-wrap:wrap; }
+  h1 { font-size:17px; margin:0; }
+  .badge { padding:4px 12px; border-radius:12px; font-weight:700; font-size:13px; }
+  .badge.v1 { background:#5a3b1e; color:#ffb86b; }
+  .badge.v2 { background:#1e4a2f; color:#7bffa8; }
+  button { background:#2b3a5c; color:#dbe4f0; border:1px solid #3d517e;
+           border-radius:6px; padding:6px 12px; cursor:pointer; font:inherit; font-size:13px; }
+  button:hover { background:#37497a; }
+  button.warn { border-color:#8a5a2b; }
+  main { display:grid; grid-template-columns: 1fr 1fr 1.2fr; gap:14px; padding:14px 20px; }
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
+  .card { background:#161d2e; border:1px solid #2a3550; border-radius:10px; padding:14px; }
+  .card h2 { margin:0 0 10px; font-size:14px; color:#8fb3ff; }
+  label { display:block; font-size:12px; color:#8a97b0; margin:8px 0 3px; }
+  input { width:100%; background:#0f1420; border:1px solid #2a3550; color:#dbe4f0;
+          border-radius:6px; padding:6px 8px; font:inherit; font-size:13px; }
+  .row { display:flex; gap:8px; margin-top:10px; flex-wrap:wrap; }
+  pre { background:#0b101c; border:1px solid #232c44; border-radius:8px; padding:10px;
+        font-size:12px; overflow:auto; max-height:300px; white-space:pre-wrap; word-break:break-all; }
+  #log { font-size:12px; color:#9fb4d8; max-height:120px; overflow:auto; margin-top:10px; }
+  #log div { padding:2px 0; border-bottom:1px dashed #232c44; }
+  .ok { color:#7bffa8; } .err { color:#ff7b7b; }
+  .hint { font-size:12px; color:#8a97b0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>BackupPolicy CRD 换版演练 <span class="hint">({{ group }})</span></h1>
+  <span>存储版本:</span>
+  <span id="sv-badge" class="badge v2">?</span>
+  <button class="warn" onclick="switchVersion('v1')">退回 v1 存储(只认主桶)</button>
+  <button onclick="switchVersion('v2')">切回 v2 存储(主桶+灾备桶)</button>
+  <button onclick="refreshAll()">刷新</button>
+</header>
+
+<main>
+  <section class="card">
+    <h2>v1 接口 <span class="hint">只读写主桶</span></h2>
+    <label>名称</label><input id="v1-name" value="sample-policy">
+    <label>primaryBucket(主桶)</label><input id="v1-primary" placeholder="main-bucket">
+    <div class="row">
+      <button onclick="save('v1')">保存(PUT v1)</button>
+      <button onclick="load('v1')">读取(GET v1)</button>
+      <button onclick="del('v1')">删除(DELETE v1)</button>
+    </div>
+    <pre id="v1-out">—</pre>
+  </section>
+
+  <section class="card">
+    <h2>v2 接口 <span class="hint">主桶 + 灾备桶</span></h2>
+    <label>名称</label><input id="v2-name" value="sample-policy">
+    <label>primaryBucket(主桶)</label><input id="v2-primary" placeholder="main-bucket">
+    <label>drBucket(灾备桶)</label><input id="v2-dr" placeholder="dr-bucket">
+    <div class="row">
+      <button onclick="save('v2')">保存(PUT v2)</button>
+      <button onclick="load('v2')">读取(GET v2)</button>
+      <button onclick="del('v2')">删除(DELETE v2)</button>
+    </div>
+    <pre id="v2-out">—</pre>
+  </section>
+
+  <section class="card">
+    <h2>etcd 落盘视图 <span class="hint">实际存储的 spec(每 2s 自动刷新)</span></h2>
+    <pre id="etcd-out">—</pre>
+    <h2 style="margin-top:12px">对象列表(v2 视图)</h2>
+    <pre id="list-out">—</pre>
+  </section>
+</main>
+
+<div style="padding:0 20px 20px">
+  <div class="card"><h2>操作日志</h2><div id="log"></div></div>
+</div>
+
+<script>
+const BASE = "/apis/{{ group }}";
+const $ = id => document.getElementById(id);
+
+function log(msg, ok=true) {
+  const d = document.createElement("div");
+  d.className = ok ? "ok" : "err";
+  d.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+  $("log").prepend(d);
+}
+
+async function api(method, url, body) {
+  const r = await fetch(url, {
+    method,
+    headers: {"Content-Type": "application/json"},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await r.json().catch(() => ({}));
+  return {status: r.status, data};
+}
+
+async function refreshStorageVersion() {
+  const {data} = await api("GET", "/api/storage-version");
+  const b = $("sv-badge");
+  b.textContent = data.storageVersion;
+  b.className = "badge " + data.storageVersion;
+}
+
+async function refreshEtcd() {
+  const {data} = await api("GET", "/api/etcd");
+  $("etcd-out").textContent = JSON.stringify(data, null, 2);
+}
+
+async function refreshList() {
+  const {data} = await api("GET", `${BASE}/v2/backuppolicies`);
+  $("list-out").textContent = JSON.stringify(data.items.map(i => ({
+    name: i.metadata.name, spec: i.spec
+  })), null, 2);
+}
+
+function refreshAll() { refreshStorageVersion(); refreshEtcd(); refreshList(); }
+
+async function switchVersion(v) {
+  const {status, data} = await api("POST", "/api/storage-version", {version: v});
+  if (status === 200) {
+    log(`存储版本 ${data.migration.old} -> ${data.migration.new},迁移对象 ${data.migration.migrated} 个`);
+  } else {
+    log(`切换失败: ${data.message || status}`, false);
+  }
+  refreshAll();
+}
+
+async function save(ver) {
+  const name = $(ver + "-name").value.trim();
+  const spec = {primaryBucket: $(ver + "-primary").value};
+  if (ver === "v2") spec.drBucket = $(ver + "-dr").value;
+  const {status, data} = await api("PUT", `${BASE}/${ver}/backuppolicies/${name}`, {spec});
+  $(ver + "-out").textContent = JSON.stringify(data, null, 2);
+  log(`PUT ${ver} ${name} -> ${status}`, status < 300);
+  refreshAll();
+}
+
+async function load(ver) {
+  const name = $(ver + "-name").value.trim();
+  const {status, data} = await api("GET", `${BASE}/${ver}/backuppolicies/${name}`);
+  $(ver + "-out").textContent = JSON.stringify(data, null, 2);
+  if (status === 200) {
+    $(ver + "-primary").value = data.spec.primaryBucket || "";
+    if (ver === "v2") $(ver + "-dr").value = data.spec.drBucket || "";
+  }
+  log(`GET ${ver} ${name} -> ${status}`, status < 300);
+}
+
+async function del(ver) {
+  const name = $(ver + "-name").value.trim();
+  const {status, data} = await api("DELETE", `${BASE}/${ver}/backuppolicies/${name}`);
+  $(ver + "-out").textContent = JSON.stringify(data, null, 2);
+  log(`DELETE ${ver} ${name} -> ${status}`, status < 300);
+  refreshAll();
+}
+
+refreshAll();
+setInterval(refreshEtcd, 2000);
+</script>
+</body>
+</html>
