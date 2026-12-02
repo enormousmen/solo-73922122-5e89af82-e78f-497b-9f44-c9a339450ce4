@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>BackupPolicy CRD 换版演练</title>
 <style>
   * { box-sizing: border-box; }
@@ -17,6 +18,8 @@
            border-radius:6px; padding:6px 12px; cursor:pointer; font:inherit; font-size:13px; }
   button:hover { background:#37497a; }
   button.warn { border-color:#8a5a2b; }
+  button.primary { background:#1f4d34; border-color:#2f7a52; }
+  button.primary:hover { background:#286344; }
   main { display:grid; grid-template-columns: 1fr 1fr 1.2fr; gap:14px; padding:14px 20px; }
   @media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
   .card { background:#161d2e; border:1px solid #2a3550; border-radius:10px; padding:14px; }
@@ -30,7 +33,32 @@
   #log { font-size:12px; color:#9fb4d8; max-height:120px; overflow:auto; margin-top:10px; }
   #log div { padding:2px 0; border-bottom:1px dashed #232c44; }
   .ok { color:#7bffa8; } .err { color:#ff7b7b; }
-  .hint { font-size:12px; color:#8a97b0; }
+  .hint { font-size:12px; color:#8a97b0; font-weight:400; }
+
+  /* 控制器应用回执区 */
+  .apply-wrap { padding:14px 20px 0; }
+  .apply-bar { display:flex; align-items:flex-end; gap:12px; flex-wrap:wrap; margin-bottom:12px; }
+  .apply-bar label { margin:0; }
+  #apply-name { max-width:240px; }
+  #apply-summary { font-size:13px; font-weight:700; }
+  .ctrl-grid { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  @media (max-width: 900px) { .ctrl-grid { grid-template-columns:1fr; } }
+  .ctrl-panel { background:#0b101c; border:1px solid #232c44; border-radius:10px; padding:12px 14px; }
+  .ctrl-head { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  .ctrl-head h3 { margin:0; font-size:14px; }
+  .st { padding:3px 10px; border-radius:12px; font-size:12px; font-weight:700; white-space:nowrap; }
+  .st-current { background:#1e4a2f; color:#7bffa8; }
+  .st-needs_apply { background:#4a3a1e; color:#ffd47b; }
+  .st-rebuilt, .st-missing { background:#4a1e1e; color:#ff9b9b; }
+  .st-never { background:#2a3550; color:#aebbd6; }
+  .meta-line { font-size:12px; color:#8a97b0; margin:7px 0 0; line-height:1.5; word-break:break-all; }
+  .meta-line b { color:#c6d2ea; font-weight:600; }
+  .ctrl-actions { display:flex; gap:8px; margin-top:10px; flex-wrap:wrap; }
+  .report-msg { font-size:12px; padding:7px 9px; border-radius:6px; margin-top:9px;
+                white-space:pre-wrap; word-break:break-all; line-height:1.5; }
+  .report-msg.bad { background:#331b1b; color:#ff9b9b; border:1px solid #5a2b2b; }
+  .report-msg.good { background:#16301f; color:#7bffa8; border:1px solid #2b5a3d; }
+  .ticket-id { color:#6f86b8; }
 </style>
 </head>
 <body>
@@ -42,6 +70,23 @@
   <button onclick="switchVersion('v2')">切回 v2 存储(主桶+灾备桶)</button>
   <button onclick="refreshAll()">刷新</button>
 </header>
+
+<section class="apply-wrap">
+  <div class="card">
+    <h2>备份控制器应用回执 <span class="hint">分别模拟 v1 / v2 控制器读取 BackupPolicy,稍后回报"已应用";页面按当前配置修订判定两版是否已应用</span></h2>
+    <div class="apply-bar">
+      <label for="apply-name">策略名称</label>
+      <input id="apply-name" value="sample-policy" spellcheck="false">
+      <span id="apply-summary" class="hint">加载中…</span>
+      <span class="hint">规则:只改灾备桶 → v1 确认仍有效、v2 须重新应用;改主桶 → 两版都要重新应用;
+        桶值改走再改回也算变更;切换存储版本不影响回执状态。</span>
+    </div>
+    <div class="ctrl-grid" id="ctrl-grid">
+      <div class="ctrl-panel" id="panel-v1">加载中…</div>
+      <div class="ctrl-panel" id="panel-v2">加载中…</div>
+    </div>
+  </div>
+</section>
 
 <main>
   <section class="card">
@@ -84,6 +129,14 @@
 <script>
 const BASE = "/apis/{{ group }}";
 const $ = id => document.getElementById(id);
+let applyData = null;
+
+function escapeHtml(s) {
+  return String(s == null ? "" : s)
+    .replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+}
+function fmtTime(ts) { return ts ? new Date(ts * 1000).toLocaleTimeString() : "—"; }
 
 function log(msg, ok=true) {
   const d = document.createElement("div");
@@ -121,12 +174,12 @@ async function refreshList() {
   })), null, 2);
 }
 
-function refreshAll() { refreshStorageVersion(); refreshEtcd(); refreshList(); }
+function refreshAll() { refreshStorageVersion(); refreshEtcd(); refreshList(); refreshApplyStatus(); }
 
 async function switchVersion(v) {
   const {status, data} = await api("POST", "/api/storage-version", {version: v});
   if (status === 200) {
-    log(`存储版本 ${data.migration.old} -> ${data.migration.new},迁移对象 ${data.migration.migrated} 个`);
+    log(`存储版本 ${data.migration.old} -> ${data.migration.new},迁移对象 ${data.migration.migrated} 个(不影响回执状态)`);
   } else {
     log(`切换失败: ${data.message || status}`, false);
   }
@@ -135,11 +188,12 @@ async function switchVersion(v) {
 
 async function save(ver) {
   const name = $(ver + "-name").value.trim();
+  if (name) $("apply-name").value = name;
   const spec = {primaryBucket: $(ver + "-primary").value};
   if (ver === "v2") spec.drBucket = $(ver + "-dr").value;
   const {status, data} = await api("PUT", `${BASE}/${ver}/backuppolicies/${name}`, {spec});
   $(ver + "-out").textContent = JSON.stringify(data, null, 2);
-  log(`PUT ${ver} ${name} -> ${status}`, status < 300);
+  log(`PUT ${ver} ${name} -> ${status}(配置修订已递增,相关控制器须重新应用)`, status < 300);
   refreshAll();
 }
 
@@ -156,14 +210,123 @@ async function load(ver) {
 
 async function del(ver) {
   const name = $(ver + "-name").value.trim();
+  if (name) $("apply-name").value = name;
   const {status, data} = await api("DELETE", `${BASE}/${ver}/backuppolicies/${name}`);
   $(ver + "-out").textContent = JSON.stringify(data, null, 2);
-  log(`DELETE ${ver} ${name} -> ${status}`, status < 300);
+  log(`DELETE ${ver} ${name} -> ${status}(同名重建前的旧回报将被拒绝)`, status < 300);
   refreshAll();
+}
+
+// ------------------------------------------------- 控制器读取 / 回报
+const STATUS_TEXT = {
+  current: ["已应用当前配置", "st-current"],
+  needs_apply: ["配置已变更,待重新应用", "st-needs_apply"],
+  rebuilt: ["确认属于同名重建前,已失效", "st-rebuilt"],
+  never: ["尚未回报确认", "st-never"],
+  missing: ["策略不存在", "st-missing"],
+};
+
+function renderControllerPanel(c, info) {
+  const [text, cls] = STATUS_TEXT[info.status] || STATUS_TEXT.never;
+  const cur = info.current || {};
+  const ack = info.ack;
+  const pend = info.pendingTicket;
+  const lr = info.lastReport;
+
+  let meta = "";
+  meta += `<div class="meta-line">当前配置修订:<b>rev ${escapeHtml(cur.cfgRev ?? "—")}</b>`
+       + (cur.spec ? ` · 当前 ${c} 视图:<b>${escapeHtml(JSON.stringify(cur.spec))}</b>` : "") + `</div>`;
+  if (ack) {
+    meta += `<div class="meta-line">最近有效确认:<b>rev ${escapeHtml(ack.cfgRev)}</b> · ${fmtTime(ack.at)}`
+          + (ack.uid && cur.uid && ack.uid !== cur.uid ? ` · <span style="color:#ff9b9b">incarnation 已更换</span>` : "") + `</div>`;
+  } else {
+    meta += `<div class="meta-line">最近有效确认:<span>无</span></div>`;
+  }
+  if (pend) {
+    meta += `<div class="meta-line">待回报读取票据:<span class="ticket-id">${escapeHtml(pend.ticketId)}</span>`
+          + ` · 读取于 rev ${escapeHtml(pend.cfgRev)} · ${fmtTime(pend.readAt)}`
+          + (pend.reportAt ? ` · 已于 ${fmtTime(pend.reportAt)} 回报(结果:${pend.reportOk ? "采纳" : "拒绝 " + escapeHtml(pend.reportReason || "")})` : " · <b style=\"color:#ffd47b\">尚未回报</b>")
+          + `</div>`;
+  }
+  let msg = "";
+  if (lr) {
+    const good = lr.ok;
+    msg += `<div class="report-msg ${good ? "good" : "bad"}">最近回报 ${good ? "已采纳" : "已拒绝"}`
+         + `(${fmtTime(lr.at)}${lr.reason ? " · " + escapeHtml(lr.reason) : ""}):${escapeHtml(lr.message || "")}</div>`;
+  }
+
+  $(`panel-${c}`).innerHTML = `
+    <div class="ctrl-head">
+      <h3>${c.toUpperCase()} 控制器 <span class="hint">${c === "v1" ? "只认主桶 primaryBucket" : "主桶 + 灾备桶"}</span></h3>
+      <span class="st ${cls}">${text}</span>
+    </div>
+    ${meta}
+    ${msg}
+    <div class="ctrl-actions">
+      <button onclick="simulateRead('${c}')">模拟 ${c.toUpperCase()} 控制器读取</button>
+      <button class="primary" onclick="reportApplied('${c}')">回报已应用(最近读取票据)</button>
+    </div>`;
+}
+
+function renderApply(data) {
+  applyData = data;
+  for (const c of ["v1", "v2"]) renderControllerPanel(c, data.controllers[c]);
+  const parts = ["v1", "v2"].map(c => {
+    const info = data.controllers[c];
+    const ok = info.appliedCurrent;
+    const label = STATUS_TEXT[info.status]?.[0] || info.status;
+    return `<span style="color:${ok ? "#7bffa8" : "#ffd47b"}">${c.toUpperCase()} ${ok ? "✓" : "…"} ${escapeHtml(label)}(rev ${info.current?.cfgRev ?? "—"})</span>`;
+  });
+  $("apply-summary").innerHTML = parts.join("　｜　");
+}
+
+async function refreshApplyStatus() {
+  const name = $("apply-name").value.trim() || "sample-policy";
+  try {
+    const {status, data} = await api("GET", `/api/controllers/${encodeURIComponent(name)}/status`);
+    if (status === 200) renderApply(data);
+    else $("apply-summary").textContent = `状态查询失败: ${data.message || status}`;
+  } catch (e) {
+    $("apply-summary").textContent = "状态查询失败: " + e;
+  }
+}
+
+async function simulateRead(c) {
+  const name = $("apply-name").value.trim();
+  const {status, data} = await api("POST", `/api/controllers/${c}/read`, {name});
+  if (status === 201) {
+    log(`模拟 ${c.toUpperCase()} 控制器读取 ${name}:票据 ${data.ticketId},快照 rev${data.cfgRev} ${JSON.stringify(data.snapshot)}`);
+  } else {
+    log(`${c} 读取失败: ${data.message || status}`, false);
+  }
+  refreshApplyStatus();
+}
+
+async function reportApplied(c) {
+  const name = $("apply-name").value.trim();
+  const info = applyData && applyData.controllers[c];
+  const ticketId = info && info.pendingTicket && info.pendingTicket.ticketId;
+  if (!ticketId) {
+    log(`${c} 尚无读取票据,请先点击"模拟 ${c.toUpperCase()} 控制器读取"`, false);
+    return;
+  }
+  const {status, data} = await api("POST", `/api/controllers/${c}/report`, {name, ticketId});
+  if (status === 200 && data.accepted) {
+    log(`${c.toUpperCase()} 回报已采纳:${data.message}`);
+  } else {
+    log(`${c.toUpperCase()} 回报被拒绝(${data.reason || status}):${data.message}`, false);
+  }
+  refreshApplyStatus();
+}
+
+$("apply-name").addEventListener("change", refreshApplyStatus);
+for (const id of ["v1-name", "v2-name"]) {
+  $(id).addEventListener("change", e => { $("apply-name").value = e.target.value.trim(); refreshApplyStatus(); });
 }
 
 refreshAll();
 setInterval(refreshEtcd, 2000);
+setInterval(refreshApplyStatus, 2000);
 </script>
 </body>
 </html>

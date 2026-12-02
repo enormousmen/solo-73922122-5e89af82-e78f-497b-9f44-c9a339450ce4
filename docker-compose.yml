@@ -8,8 +8,14 @@ services:
       DB_PATH: /data/backuppolicy.db
       PORT: "8080"
     volumes:
-      - drill-data:/data   # SQLite 落盘,重启后沿用已生效的版本和配置
+      - drill-data:/data   # SQLite 落盘,重启后沿用已生效的版本、配置与控制器回执
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
 
 volumes:
   drill-data:

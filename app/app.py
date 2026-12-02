@@ -82,6 +82,72 @@ def etcd_dump():
     return jsonify(store.raw())
 
 
+# ----------------------------------------------- 控制器读取 / 应用回执演练
+@app.get("/api/controllers/<name>/status")
+def controller_status(name: str):
+    """两版模拟控制器各自是否已应用当前配置(页面轮询)。"""
+    return jsonify(store.controller_status(name))
+
+
+@app.get("/api/apply-status/<name>")
+def apply_status_alias(name: str):
+    """同上,便于按"应用状态"语义调用。"""
+    return jsonify(store.controller_status(name))
+
+
+@app.get("/api/apply-status")
+def apply_status_query():
+    name = (request.args.get("name") or "").strip()
+    if not name:
+        raise StoreError("缺少 name 查询参数", status=400)
+    return jsonify(store.controller_status(name))
+
+
+@app.get("/api/controller-status")
+def controller_status_query_alias():
+    """查询形式的应用状态别名:/api/controller-status?name=<name>。"""
+    return apply_status_query()
+
+
+@app.post("/api/controllers/<controller>/read")
+def controller_read(controller: str):
+    """模拟指定版本控制器读取 BackupPolicy,生成持久化读取票据。"""
+    body = request.get_json(force=True, silent=True) or {}
+    name = (body.get("name") or "").strip()
+    if not name:
+        raise StoreError("缺少 name", status=400)
+    result = store.controller_read(name, controller)
+    return jsonify(result), 201
+
+
+@app.post("/api/controller/<controller>/read")
+def controller_read_alias(controller: str):
+    return controller_read(controller)
+
+
+@app.post("/api/controllers/<controller>/report")
+def controller_report(controller: str):
+    """控制器稍后回报"已应用";按提交时策略判定,过时/重建前回报返回 409。"""
+    body = request.get_json(force=True, silent=True) or {}
+    name = (body.get("name") or "").strip()
+    if not name:
+        raise StoreError("缺少 name", status=400)
+    ticket_id = body.get("ticketId") or body.get("ticket_id")
+    result = store.controller_report(
+        name,
+        controller,
+        ticket_id=ticket_id,
+        explicit=body if not ticket_id else None,
+    )
+    return jsonify(result), (200 if result.get("accepted") else 409)
+
+
+@app.post("/api/controller/<controller>/ack")
+def controller_ack_alias(controller: str):
+    """回报(ack)别名,请求体同 /api/controllers/<v>/report。"""
+    return controller_report(controller)
+
+
 # ------------------------------------------------------------- 网页控制台
 @app.get("/")
 def index():
